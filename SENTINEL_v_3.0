@@ -1,0 +1,951 @@
+“””
+╔══════════════════════════════════════════════════════════════════╗
+║  S E N T I N E L   v3.0  —  Tactical Surveillance System       ║
+║  Motion-Activated Security Camera for Windows                   ║
+║  Optimized for Onn USB Webcam                                   ║
+╚══════════════════════════════════════════════════════════════════╝
+
+REQUIREMENTS:
+pip install opencv-python Pillow numpy
+
+USAGE:
+python sentinel_cam.py
+
+NOTES:
+- Captures are saved to a ‘sentinel_captures’ folder in the same directory
+- Night vision applies a green-phosphor filter with brightness boost
+- Motion detection uses frame differencing with adjustable sensitivity
+- Tested on Windows 10/11 with USB webcams (Onn, Logitech, etc.)
+“””
+
+import cv2
+import numpy as np
+import tkinter as tk
+from tkinter import ttk
+from PIL import Image, ImageTk, ImageDraw, ImageFont
+import threading
+import time
+import os
+import sys
+import datetime
+import json
+import queue
+import traceback
+
+# ─── CONFIGURATION ───────────────────────────────────────────────
+
+CONFIG = {
+“cam_index”: 0,             # Camera index (0 = default/first webcam)
+“cam_width”: 640,           # Capture width
+“cam_height”: 480,          # Capture height
+“fps_target”: 30,           # Target FPS
+“motion_cooldown”: 2.0,     # Seconds between motion captures
+“capture_dir”: “sentinel_captures”,
+“max_log_lines”: 200,
+“gui_update_ms”: 33,        # ~30fps GUI refresh
+}
+
+# ─── COLOR THEME ─────────────────────────────────────────────────
+
+THEME = {
+“bg_darkest”:    “#0a0a0a”,
+“bg_dark”:       “#111111”,
+“bg_panel”:      “#1a1a1a”,
+“bg_widget”:     “#222222”,
+“border”:        “#2a2a2a”,
+“border_active”: “#ff3333”,
+“text_primary”:  “#cccccc”,
+“text_dim”:      “#666666”,
+“text_bright”:   “#ffffff”,
+“accent_red”:    “#ff3333”,
+“accent_green”:  “#33ff33”,
+“accent_amber”:  “#ffaa00”,
+“accent_cyan”:   “#00cccc”,
+“alert_bg”:      “#1a0000”,
+“safe_bg”:       “#001a00”,
+}
+
+class MotionDetector:
+“”“Frame-differencing motion detector with configurable sensitivity.”””
+
+```
+def __init__(self):
+    self.prev_gray = None
+    self.sensitivity = 25        # Threshold (lower = more sensitive)
+    self.min_area = 500          # Min contour area to count as motion
+    self.motion_detected = False
+    self.motion_level = 0.0      # 0.0 to 1.0
+    self.contours = []
+
+def set_sensitivity(self, value):
+    """Set sensitivity: 1 (max) to 50 (min). Internally maps to threshold."""
+    self.sensitivity = max(1, min(50, int(value)))
+
+def detect(self, frame):
+    """Process a frame and return motion data."""
+    gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+    gray = cv2.GaussianBlur(gray, (21, 21), 0)
+
+    if self.prev_gray is None:
+        self.prev_gray = gray
+        self.motion_detected = False
+        self.motion_level = 0.0
+        self.contours = []
+        return False
+
+    # Frame difference
+    delta = cv2.absdiff(self.prev_gray, gray)
+    thresh = cv2.threshold(delta, self.sensitivity, 255, cv2.THRESH_BINARY)[1]
+    thresh = cv2.dilate(thresh, None, iterations=2)
+
+    contours, _ = cv2.findContours(
+        thresh.copy(), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE
+    )
+
+    significant = [c for c in contours if cv2.contourArea(c) > self.min_area]
+    total_area = sum(cv2.contourArea(c) for c in significant)
+    frame_area = frame.shape[0] * frame.shape[1]
+    self.motion_level = min(1.0, total_area / (frame_area * 0.1))
+    self.motion_detected = len(significant) > 0
+    self.contours = significant
+    self.prev_gray = gray
+
+    return self.motion_detected
+```
+
+class CameraCapture:
+“”“Threaded camera capture with robust init and error recovery.”””
+
+```
+def __init__(self):
+    self.cap = None
+    self.running = False
+    self.frame = None
+    self.lock = threading.Lock()
+    self.error_msg = ""
+    self.fps = 0.0
+    self._thread = None
+    self._frame_count = 0
+    self._fps_time = time.time()
+
+def start(self, cam_index=0, width=640, height=480):
+    """Initialize and start camera capture thread."""
+    self.error_msg = ""
+    try:
+        # Try DirectShow backend first on Windows (most reliable for USB cams)
+        if sys.platform == "win32":
+            self.cap = cv2.VideoCapture(cam_index, cv2.CAP_DSHOW)
+        else:
+            self.cap = cv2.VideoCapture(cam_index)
+
+        if not self.cap.isOpened():
+            # Fallback: try without specifying backend
+            self.cap = cv2.VideoCapture(cam_index)
+
+        if not self.cap.isOpened():
+            self.error_msg = (
+                f"ERROR: Cannot open camera index {cam_index}.\n"
+                "Troubleshooting:\n"
+                "  1. Make sure your Onn webcam is plugged in\n"
+                "  2. Close any other app using the camera\n"
+                "  3. Check Device Manager > Cameras\n"
+                "  4. Try changing cam_index in CONFIG (0, 1, 2...)"
+            )
+            return False
+
+        # Configure camera
+        self.cap.set(cv2.CAP_PROP_FRAME_WIDTH, width)
+        self.cap.set(cv2.CAP_PROP_FRAME_HEIGHT, height)
+        self.cap.set(cv2.CAP_PROP_FPS, CONFIG["fps_target"])
+
+        # Verify we can actually read a frame
+        for attempt in range(10):
+            ret, test_frame = self.cap.read()
+            if ret and test_frame is not None and test_frame.size > 0:
+                break
+            time.sleep(0.1)
+        else:
+            self.error_msg = (
+                "ERROR: Camera opened but cannot read frames.\n"
+                "The Onn webcam may need a moment to initialize.\n"
+                "Please try again in a few seconds."
+            )
+            self.cap.release()
+            self.cap = None
+            return False
+
+        actual_w = int(self.cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+        actual_h = int(self.cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+        print(f"[SENTINEL] Camera ready: {actual_w}x{actual_h}")
+
+        self.running = True
+        self._thread = threading.Thread(target=self._capture_loop, daemon=True)
+        self._thread.start()
+        return True
+
+    except Exception as e:
+        self.error_msg = f"Camera init error: {e}\n{traceback.format_exc()}"
+        return False
+
+def _capture_loop(self):
+    """Continuous frame capture in background thread."""
+    while self.running:
+        try:
+            if self.cap is None or not self.cap.isOpened():
+                self.error_msg = "Camera disconnected"
+                self.running = False
+                break
+
+            ret, frame = self.cap.read()
+            if ret and frame is not None and frame.size > 0:
+                with self.lock:
+                    self.frame = frame.copy()
+                self._frame_count += 1
+                elapsed = time.time() - self._fps_time
+                if elapsed >= 1.0:
+                    self.fps = self._frame_count / elapsed
+                    self._frame_count = 0
+                    self._fps_time = time.time()
+            else:
+                time.sleep(0.01)
+        except Exception as e:
+            self.error_msg = f"Capture error: {e}"
+            time.sleep(0.1)
+
+        time.sleep(0.001)  # Prevent CPU spin
+
+def get_frame(self):
+    """Get the latest frame (thread-safe)."""
+    with self.lock:
+        if self.frame is not None:
+            return self.frame.copy()
+        return None
+
+def stop(self):
+    """Stop capture and release camera."""
+    self.running = False
+    if self._thread is not None:
+        self._thread.join(timeout=2.0)
+    if self.cap is not None:
+        try:
+            self.cap.release()
+        except:
+            pass
+        self.cap = None
+```
+
+class SentinelApp:
+“”“Main application: SENTINEL Tactical Surveillance System.”””
+
+```
+def __init__(self):
+    self.root = tk.Tk()
+    self.root.title("SENTINEL v3.0 — Tactical Surveillance")
+    self.root.configure(bg=THEME["bg_darkest"])
+    self.root.geometry("1080x780")
+    self.root.minsize(900, 650)
+    self.root.protocol("WM_DELETE_WINDOW", self._on_close)
+
+    # Try to set dark title bar on Windows
+    try:
+        self.root.update()
+        from ctypes import windll, byref, c_int
+        hwnd = windll.user32.GetParent(self.root.winfo_id())
+        DWMWA_USE_IMMERSIVE_DARK_MODE = 20
+        windll.dwmapi.DwmSetWindowAttribute(
+            hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE,
+            byref(c_int(1)), 4
+        )
+    except:
+        pass
+
+    # State
+    self.camera = CameraCapture()
+    self.detector = MotionDetector()
+    self.night_vision = False
+    self.monitoring = False
+    self.recording = False
+    self.last_capture_time = 0
+    self.alert_count = 0
+    self.session_start = datetime.datetime.now()
+    self.log_queue = queue.Queue()
+    self.log_lines = []
+    self.photo_ref = None  # CRITICAL: prevent GC of displayed image
+    self.closing = False
+
+    # Ensure capture directory
+    os.makedirs(CONFIG["capture_dir"], exist_ok=True)
+
+    self._build_ui()
+    self._start_camera()
+
+def _build_ui(self):
+    """Construct the full tactical UI."""
+    # ─── STYLE CONFIG ────────────────────────────────────────
+    style = ttk.Style()
+    style.theme_use("clam")
+    style.configure("Dark.TFrame", background=THEME["bg_darkest"])
+    style.configure("Panel.TFrame", background=THEME["bg_panel"])
+    style.configure("Dark.TLabel",
+                    background=THEME["bg_darkest"],
+                    foreground=THEME["text_primary"],
+                    font=("Consolas", 9))
+    style.configure("Header.TLabel",
+                    background=THEME["bg_darkest"],
+                    foreground=THEME["accent_red"],
+                    font=("Consolas", 10, "bold"))
+    style.configure("Status.TLabel",
+                    background=THEME["bg_panel"],
+                    foreground=THEME["accent_green"],
+                    font=("Consolas", 9))
+    style.configure("Alert.TLabel",
+                    background=THEME["bg_panel"],
+                    foreground=THEME["accent_red"],
+                    font=("Consolas", 9, "bold"))
+    style.configure("Tactical.TButton",
+                    background=THEME["bg_widget"],
+                    foreground=THEME["text_primary"],
+                    font=("Consolas", 9, "bold"),
+                    borderwidth=1,
+                    relief="solid",
+                    padding=(10, 5))
+    style.map("Tactical.TButton",
+              background=[("active", THEME["border_active"]),
+                          ("pressed", THEME["accent_red"])],
+              foreground=[("active", THEME["text_bright"])])
+    style.configure("Red.TButton",
+                    background="#331111",
+                    foreground=THEME["accent_red"],
+                    font=("Consolas", 9, "bold"),
+                    borderwidth=1, relief="solid", padding=(10, 5))
+    style.map("Red.TButton",
+              background=[("active", "#551111")])
+    style.configure("Tactical.TScale",
+                    background=THEME["bg_darkest"],
+                    troughcolor=THEME["bg_widget"],
+                    sliderthickness=14)
+
+    # ─── TOP BAR ────────────────────────────────────────────
+    top_bar = tk.Frame(self.root, bg=THEME["bg_dark"], height=40)
+    top_bar.pack(fill="x", side="top")
+    top_bar.pack_propagate(False)
+
+    tk.Label(top_bar, text="◆ SENTINEL",
+             bg=THEME["bg_dark"], fg=THEME["accent_red"],
+             font=("Consolas", 14, "bold")).pack(side="left", padx=12, pady=6)
+    tk.Label(top_bar, text="v3.0 // TACTICAL SURVEILLANCE SYSTEM",
+             bg=THEME["bg_dark"], fg=THEME["text_dim"],
+             font=("Consolas", 9)).pack(side="left", padx=4, pady=6)
+
+    self.clock_label = tk.Label(top_bar, text="",
+                                bg=THEME["bg_dark"], fg=THEME["accent_cyan"],
+                                font=("Consolas", 10, "bold"))
+    self.clock_label.pack(side="right", padx=12, pady=6)
+
+    self.status_indicator = tk.Label(top_bar, text="● STANDBY",
+                                     bg=THEME["bg_dark"],
+                                     fg=THEME["accent_amber"],
+                                     font=("Consolas", 10, "bold"))
+    self.status_indicator.pack(side="right", padx=12, pady=6)
+
+    # ─── MAIN LAYOUT ────────────────────────────────────────
+    main_frame = tk.Frame(self.root, bg=THEME["bg_darkest"])
+    main_frame.pack(fill="both", expand=True, padx=6, pady=4)
+
+    # Left: video feed
+    left_frame = tk.Frame(main_frame, bg=THEME["bg_darkest"])
+    left_frame.pack(side="left", fill="both", expand=True)
+
+    # Video label header
+    vid_header = tk.Frame(left_frame, bg=THEME["bg_panel"], height=24)
+    vid_header.pack(fill="x", padx=2, pady=(0, 2))
+    tk.Label(vid_header, text="▌LIVE FEED",
+             bg=THEME["bg_panel"], fg=THEME["accent_red"],
+             font=("Consolas", 9, "bold")).pack(side="left", padx=6, pady=2)
+    self.fps_label = tk.Label(vid_header, text="FPS: --",
+                              bg=THEME["bg_panel"], fg=THEME["text_dim"],
+                              font=("Consolas", 8))
+    self.fps_label.pack(side="right", padx=6, pady=2)
+    self.res_label = tk.Label(vid_header, text="RES: --",
+                              bg=THEME["bg_panel"], fg=THEME["text_dim"],
+                              font=("Consolas", 8))
+    self.res_label.pack(side="right", padx=6, pady=2)
+
+    # Video canvas
+    self.video_label = tk.Label(left_frame, bg="#000000",
+                                 relief="solid", borderwidth=1,
+                                 highlightbackground=THEME["border"],
+                                 highlightthickness=1)
+    self.video_label.pack(fill="both", expand=True, padx=2, pady=0)
+
+    # Motion bar below video
+    motion_bar = tk.Frame(left_frame, bg=THEME["bg_panel"], height=30)
+    motion_bar.pack(fill="x", padx=2, pady=(2, 0))
+    motion_bar.pack_propagate(False)
+    tk.Label(motion_bar, text="MOTION:",
+             bg=THEME["bg_panel"], fg=THEME["text_dim"],
+             font=("Consolas", 8, "bold")).pack(side="left", padx=6)
+    self.motion_canvas = tk.Canvas(motion_bar, bg=THEME["bg_widget"],
+                                    height=14, highlightthickness=0)
+    self.motion_canvas.pack(side="left", fill="x", expand=True, padx=4, pady=7)
+    self.motion_pct_label = tk.Label(motion_bar, text="0%",
+                                      bg=THEME["bg_panel"],
+                                      fg=THEME["accent_green"],
+                                      font=("Consolas", 9, "bold"))
+    self.motion_pct_label.pack(side="right", padx=6)
+
+    # ─── RIGHT PANEL ────────────────────────────────────────
+    right_panel = tk.Frame(main_frame, bg=THEME["bg_darkest"], width=300)
+    right_panel.pack(side="right", fill="y", padx=(4, 0))
+    right_panel.pack_propagate(False)
+
+    # Controls section
+    ctrl_header = tk.Frame(right_panel, bg=THEME["bg_panel"])
+    ctrl_header.pack(fill="x", pady=(0, 4))
+    tk.Label(ctrl_header, text="▌CONTROLS",
+             bg=THEME["bg_panel"], fg=THEME["accent_red"],
+             font=("Consolas", 9, "bold")).pack(side="left", padx=6, pady=3)
+
+    ctrl_frame = tk.Frame(right_panel, bg=THEME["bg_darkest"])
+    ctrl_frame.pack(fill="x", pady=(0, 6))
+
+    # Monitor toggle
+    self.monitor_btn = tk.Button(
+        ctrl_frame, text="▶  ARM SYSTEM", font=("Consolas", 10, "bold"),
+        bg="#112211", fg=THEME["accent_green"],
+        activebackground="#224422", activeforeground=THEME["accent_green"],
+        relief="solid", bd=1, cursor="hand2",
+        command=self._toggle_monitoring
+    )
+    self.monitor_btn.pack(fill="x", padx=4, pady=2, ipady=6)
+
+    # Night vision toggle
+    self.nv_btn = tk.Button(
+        ctrl_frame, text="☾  NIGHT VISION: OFF", font=("Consolas", 9, "bold"),
+        bg=THEME["bg_widget"], fg=THEME["text_dim"],
+        activebackground=THEME["bg_panel"],
+        activeforeground=THEME["accent_green"],
+        relief="solid", bd=1, cursor="hand2",
+        command=self._toggle_night_vision
+    )
+    self.nv_btn.pack(fill="x", padx=4, pady=2, ipady=3)
+
+    # Manual capture
+    tk.Button(
+        ctrl_frame, text="◉  MANUAL CAPTURE", font=("Consolas", 9, "bold"),
+        bg=THEME["bg_widget"], fg=THEME["accent_amber"],
+        activebackground=THEME["bg_panel"],
+        activeforeground=THEME["accent_amber"],
+        relief="solid", bd=1, cursor="hand2",
+        command=self._manual_capture
+    ).pack(fill="x", padx=4, pady=2, ipady=3)
+
+    # Open captures folder
+    tk.Button(
+        ctrl_frame, text="📁  OPEN CAPTURES", font=("Consolas", 9, "bold"),
+        bg=THEME["bg_widget"], fg=THEME["text_dim"],
+        activebackground=THEME["bg_panel"],
+        relief="solid", bd=1, cursor="hand2",
+        command=self._open_captures_folder
+    ).pack(fill="x", padx=4, pady=2, ipady=3)
+
+    # ─── SENSITIVITY CONTROL ────────────────────────────────
+    sens_header = tk.Frame(right_panel, bg=THEME["bg_panel"])
+    sens_header.pack(fill="x", pady=(6, 4))
+    tk.Label(sens_header, text="▌SENSITIVITY",
+             bg=THEME["bg_panel"], fg=THEME["accent_red"],
+             font=("Consolas", 9, "bold")).pack(side="left", padx=6, pady=3)
+
+    sens_frame = tk.Frame(right_panel, bg=THEME["bg_darkest"])
+    sens_frame.pack(fill="x", pady=(0, 4))
+
+    # Labels for scale
+    scale_labels = tk.Frame(sens_frame, bg=THEME["bg_darkest"])
+    scale_labels.pack(fill="x", padx=8)
+    tk.Label(scale_labels, text="HIGH", bg=THEME["bg_darkest"],
+             fg=THEME["accent_red"], font=("Consolas", 7, "bold")
+             ).pack(side="left")
+    tk.Label(scale_labels, text="LOW", bg=THEME["bg_darkest"],
+             fg=THEME["accent_green"], font=("Consolas", 7, "bold")
+             ).pack(side="right")
+
+    self.sens_var = tk.IntVar(value=25)
+    self.sens_scale = tk.Scale(
+        sens_frame, from_=1, to=50, orient="horizontal",
+        variable=self.sens_var, command=self._on_sensitivity_change,
+        bg=THEME["bg_darkest"], fg=THEME["text_primary"],
+        troughcolor=THEME["bg_widget"], highlightthickness=0,
+        sliderrelief="flat", sliderlength=20,
+        activebackground=THEME["accent_red"],
+        font=("Consolas", 8), showvalue=False,
+        length=250
+    )
+    self.sens_scale.pack(fill="x", padx=6, pady=0)
+
+    self.sens_value_label = tk.Label(
+        sens_frame, text="THRESHOLD: 25  (MEDIUM)",
+        bg=THEME["bg_darkest"], fg=THEME["text_dim"],
+        font=("Consolas", 8)
+    )
+    self.sens_value_label.pack(pady=(0, 4))
+
+    # Min area control
+    area_frame = tk.Frame(right_panel, bg=THEME["bg_darkest"])
+    area_frame.pack(fill="x", pady=(0, 4))
+    tk.Label(area_frame, text="MIN DETECT AREA:",
+             bg=THEME["bg_darkest"], fg=THEME["text_dim"],
+             font=("Consolas", 8)).pack(side="left", padx=8)
+
+    self.area_var = tk.IntVar(value=500)
+    self.area_scale = tk.Scale(
+        area_frame, from_=100, to=5000, orient="horizontal",
+        variable=self.area_var, command=self._on_area_change,
+        bg=THEME["bg_darkest"], fg=THEME["text_primary"],
+        troughcolor=THEME["bg_widget"], highlightthickness=0,
+        sliderrelief="flat", sliderlength=16,
+        activebackground=THEME["accent_amber"],
+        font=("Consolas", 7), showvalue=True, length=140
+    )
+    self.area_scale.pack(side="right", padx=6)
+
+    # ─── STATS ──────────────────────────────────────────────
+    stats_header = tk.Frame(right_panel, bg=THEME["bg_panel"])
+    stats_header.pack(fill="x", pady=(6, 4))
+    tk.Label(stats_header, text="▌SESSION DATA",
+             bg=THEME["bg_panel"], fg=THEME["accent_red"],
+             font=("Consolas", 9, "bold")).pack(side="left", padx=6, pady=3)
+
+    stats_frame = tk.Frame(right_panel, bg=THEME["bg_darkest"])
+    stats_frame.pack(fill="x", pady=(0, 4))
+
+    self.stat_labels = {}
+    for key, label in [("alerts", "ALERTS TRIGGERED"),
+                       ("uptime", "SESSION UPTIME"),
+                       ("captures", "CAPTURES SAVED"),
+                       ("cam_status", "CAMERA STATUS")]:
+        row = tk.Frame(stats_frame, bg=THEME["bg_darkest"])
+        row.pack(fill="x", padx=8, pady=1)
+        tk.Label(row, text=f"{label}:", bg=THEME["bg_darkest"],
+                 fg=THEME["text_dim"], font=("Consolas", 8),
+                 anchor="w", width=18).pack(side="left")
+        val = tk.Label(row, text="--", bg=THEME["bg_darkest"],
+                       fg=THEME["accent_cyan"], font=("Consolas", 8, "bold"),
+                       anchor="e")
+        val.pack(side="right")
+        self.stat_labels[key] = val
+
+    # ─── EVENT LOG ───────────────────────────────────────────
+    log_header = tk.Frame(right_panel, bg=THEME["bg_panel"])
+    log_header.pack(fill="x", pady=(6, 4))
+    tk.Label(log_header, text="▌EVENT LOG",
+             bg=THEME["bg_panel"], fg=THEME["accent_red"],
+             font=("Consolas", 9, "bold")).pack(side="left", padx=6, pady=3)
+
+    self.log_text = tk.Text(
+        right_panel, bg="#0d0d0d", fg=THEME["accent_green"],
+        font=("Consolas", 8), height=10, width=38,
+        relief="solid", bd=1, highlightthickness=0,
+        insertbackground=THEME["accent_green"],
+        selectbackground=THEME["accent_red"],
+        wrap="word", state="disabled", cursor="arrow",
+        padx=6, pady=4
+    )
+    self.log_text.pack(fill="both", expand=True, padx=2, pady=(0, 2))
+    self.log_text.tag_configure("alert", foreground=THEME["accent_red"])
+    self.log_text.tag_configure("info", foreground=THEME["accent_green"])
+    self.log_text.tag_configure("warn", foreground=THEME["accent_amber"])
+    self.log_text.tag_configure("dim", foreground=THEME["text_dim"])
+
+    # ─── BOTTOM BAR ─────────────────────────────────────────
+    bottom = tk.Frame(self.root, bg=THEME["bg_dark"], height=24)
+    bottom.pack(fill="x", side="bottom")
+    bottom.pack_propagate(False)
+    tk.Label(bottom, text="SENTINEL v3.0 // CLASSIFIED // AUTHORIZED PERSONNEL ONLY",
+             bg=THEME["bg_dark"], fg=THEME["text_dim"],
+             font=("Consolas", 7)).pack(side="left", padx=8, pady=3)
+    self.bottom_status = tk.Label(bottom, text="",
+                                   bg=THEME["bg_dark"], fg=THEME["text_dim"],
+                                   font=("Consolas", 7))
+    self.bottom_status.pack(side="right", padx=8, pady=3)
+
+# ─── CAMERA INIT ─────────────────────────────────────────────
+def _start_camera(self):
+    """Initialize camera with error handling."""
+    self._log("SENTINEL v3.0 initializing...", "info")
+    self._log(f"Capture dir: {os.path.abspath(CONFIG['capture_dir'])}", "dim")
+
+    success = self.camera.start(
+        cam_index=CONFIG["cam_index"],
+        width=CONFIG["cam_width"],
+        height=CONFIG["cam_height"]
+    )
+
+    if success:
+        self._log("Camera online — feed active", "info")
+        self.stat_labels["cam_status"].config(text="ONLINE", fg=THEME["accent_green"])
+    else:
+        self._log(self.camera.error_msg, "alert")
+        self.stat_labels["cam_status"].config(text="OFFLINE", fg=THEME["accent_red"])
+
+    # Start the GUI update loop
+    self._update_gui()
+
+# ─── GUI UPDATE LOOP ─────────────────────────────────────────
+def _update_gui(self):
+    """Main GUI refresh loop — runs on the tkinter main thread."""
+    if self.closing:
+        return
+
+    try:
+        self._update_clock()
+        self._update_stats()
+        self._process_log_queue()
+        frame = self.camera.get_frame()
+
+        if frame is not None:
+            display_frame = frame.copy()
+
+            # Motion detection (always runs for the meter, alerts only if armed)
+            motion = self.detector.detect(frame)
+
+            # Apply night vision if enabled
+            if self.night_vision:
+                display_frame = self._apply_night_vision(display_frame)
+
+            # Draw motion contours
+            if self.detector.contours and self.monitoring:
+                for contour in self.detector.contours:
+                    (x, y, w, h) = cv2.boundingRect(contour)
+                    cv2.rectangle(display_frame, (x, y), (x + w, y + h),
+                                  (0, 0, 255), 2)
+
+            # Draw HUD overlay
+            display_frame = self._draw_hud(display_frame, motion)
+
+            # Update motion bar
+            self._update_motion_bar()
+
+            # Handle motion alert
+            if motion and self.monitoring:
+                self._handle_motion_alert(frame)
+
+            # Convert and display
+            self._show_frame(display_frame)
+
+            # Update FPS and resolution
+            self.fps_label.config(text=f"FPS: {self.camera.fps:.0f}")
+            h, w = frame.shape[:2]
+            self.res_label.config(text=f"RES: {w}x{h}")
+
+        elif self.camera.error_msg:
+            self.stat_labels["cam_status"].config(
+                text="ERROR", fg=THEME["accent_red"])
+
+    except Exception as e:
+        print(f"[SENTINEL] GUI error: {e}")
+        traceback.print_exc()
+
+    if not self.closing:
+        self.root.after(CONFIG["gui_update_ms"], self._update_gui)
+
+def _show_frame(self, frame):
+    """Convert OpenCV frame to tkinter-compatible image and display."""
+    try:
+        rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+        img = Image.fromarray(rgb)
+
+        # Scale to fit the label while maintaining aspect ratio
+        label_w = self.video_label.winfo_width()
+        label_h = self.video_label.winfo_height()
+        if label_w > 10 and label_h > 10:
+            img_w, img_h = img.size
+            scale = min(label_w / img_w, label_h / img_h)
+            new_w = max(1, int(img_w * scale))
+            new_h = max(1, int(img_h * scale))
+            img = img.resize((new_w, new_h), Image.LANCZOS)
+
+        self.photo_ref = ImageTk.PhotoImage(image=img)
+        self.video_label.config(image=self.photo_ref)
+    except Exception as e:
+        print(f"[SENTINEL] Display error: {e}")
+
+# ─── NIGHT VISION ────────────────────────────────────────────
+def _apply_night_vision(self, frame):
+    """Apply green-phosphor night vision effect."""
+    # Convert to grayscale
+    gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+
+    # Boost brightness and contrast using CLAHE
+    clahe = cv2.createCLAHE(clipLimit=3.0, tileGridSize=(8, 8))
+    enhanced = clahe.apply(gray)
+
+    # Apply slight blur for phosphor glow
+    enhanced = cv2.GaussianBlur(enhanced, (3, 3), 0)
+
+    # Create green channel image
+    zeros = np.zeros_like(enhanced)
+    green_frame = cv2.merge([zeros, enhanced, zeros])
+
+    # Add scanline effect (subtle)
+    for y in range(0, green_frame.shape[0], 3):
+        green_frame[y, :] = (green_frame[y, :] * 0.7).astype(np.uint8)
+
+    # Add slight vignette
+    rows, cols = enhanced.shape
+    kernel_x = cv2.getGaussianKernel(cols, cols * 0.6)
+    kernel_y = cv2.getGaussianKernel(rows, rows * 0.6)
+    kernel = kernel_y * kernel_x.T
+    mask = kernel / kernel.max()
+    for i in range(3):
+        green_frame[:, :, i] = (green_frame[:, :, i] * mask).astype(np.uint8)
+
+    return green_frame
+
+# ─── HUD OVERLAY ─────────────────────────────────────────────
+def _draw_hud(self, frame, motion):
+    """Draw tactical HUD elements on the frame."""
+    h, w = frame.shape[:2]
+    now = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+    # Corner brackets
+    blen = 30
+    color = (0, 0, 255) if (motion and self.monitoring) else (0, 180, 0)
+    thickness = 2
+
+    # Top-left
+    cv2.line(frame, (5, 5), (5+blen, 5), color, thickness)
+    cv2.line(frame, (5, 5), (5, 5+blen), color, thickness)
+    # Top-right
+    cv2.line(frame, (w-5, 5), (w-5-blen, 5), color, thickness)
+    cv2.line(frame, (w-5, 5), (w-5, 5+blen), color, thickness)
+    # Bottom-left
+    cv2.line(frame, (5, h-5), (5+blen, h-5), color, thickness)
+    cv2.line(frame, (5, h-5), (5, h-5-blen), color, thickness)
+    # Bottom-right
+    cv2.line(frame, (w-5, h-5), (w-5-blen, h-5), color, thickness)
+    cv2.line(frame, (w-5, h-5), (w-5, h-5-blen), color, thickness)
+
+    # Crosshair center
+    cx, cy = w // 2, h // 2
+    ch_size = 15
+    ch_color = (0, 100, 0) if not self.night_vision else (0, 60, 0)
+    cv2.line(frame, (cx - ch_size, cy), (cx + ch_size, cy), ch_color, 1)
+    cv2.line(frame, (cx, cy - ch_size), (cx, cy + ch_size), ch_color, 1)
+    cv2.circle(frame, (cx, cy), ch_size, ch_color, 1)
+
+    # Status text top-left
+    status = "ARMED" if self.monitoring else "STANDBY"
+    s_color = (0, 0, 255) if self.monitoring else (0, 180, 180)
+    cv2.putText(frame, f"[{status}]", (12, 24),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.5, s_color, 1, cv2.LINE_AA)
+
+    # Timestamp bottom-left
+    cv2.putText(frame, now, (12, h - 12),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.4, (150, 150, 150), 1, cv2.LINE_AA)
+
+    # ALERT flash
+    if motion and self.monitoring:
+        # Red tint overlay
+        overlay = frame.copy()
+        cv2.rectangle(overlay, (0, 0), (w, h), (0, 0, 40), -1)
+        cv2.addWeighted(overlay, 0.3, frame, 0.7, 0, frame)
+
+        cv2.putText(frame, "! MOTION DETECTED !", (w // 2 - 120, 24),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 0, 255), 2, cv2.LINE_AA)
+
+    # Night vision indicator
+    if self.night_vision:
+        cv2.putText(frame, "[NV ACTIVE]", (w - 130, 24),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.4, (0, 255, 0), 1, cv2.LINE_AA)
+
+    return frame
+
+# ─── MOTION HANDLING ─────────────────────────────────────────
+def _handle_motion_alert(self, raw_frame):
+    """Handle a motion detection event."""
+    now = time.time()
+    if now - self.last_capture_time < CONFIG["motion_cooldown"]:
+        return
+
+    self.last_capture_time = now
+    self.alert_count += 1
+
+    # Save capture
+    timestamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+    filename = f"alert_{timestamp}.jpg"
+    filepath = os.path.join(CONFIG["capture_dir"], filename)
+    try:
+        cv2.imwrite(filepath, raw_frame)
+        self._log(f"ALERT #{self.alert_count} — capture saved: {filename}", "alert")
+    except Exception as e:
+        self._log(f"Failed to save capture: {e}", "alert")
+
+def _manual_capture(self):
+    """Take a manual screenshot."""
+    frame = self.camera.get_frame()
+    if frame is None:
+        self._log("Cannot capture — no camera feed", "warn")
+        return
+    timestamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+    filename = f"manual_{timestamp}.jpg"
+    filepath = os.path.join(CONFIG["capture_dir"], filename)
+    try:
+        cv2.imwrite(filepath, frame)
+        self._log(f"Manual capture saved: {filename}", "info")
+    except Exception as e:
+        self._log(f"Save failed: {e}", "alert")
+
+def _open_captures_folder(self):
+    """Open the captures folder in the file explorer."""
+    path = os.path.abspath(CONFIG["capture_dir"])
+    try:
+        if sys.platform == "win32":
+            os.startfile(path)
+        elif sys.platform == "darwin":
+            os.system(f'open "{path}"')
+        else:
+            os.system(f'xdg-open "{path}"')
+    except Exception as e:
+        self._log(f"Cannot open folder: {e}", "warn")
+
+# ─── MOTION BAR ──────────────────────────────────────────────
+def _update_motion_bar(self):
+    """Update the motion level indicator bar."""
+    self.motion_canvas.delete("all")
+    w = self.motion_canvas.winfo_width()
+    h = self.motion_canvas.winfo_height()
+    if w < 5:
+        return
+
+    level = self.detector.motion_level
+    bar_w = int(w * level)
+
+    # Color gradient: green -> amber -> red
+    if level < 0.3:
+        color = THEME["accent_green"]
+    elif level < 0.6:
+        color = THEME["accent_amber"]
+    else:
+        color = THEME["accent_red"]
+
+    if bar_w > 0:
+        self.motion_canvas.create_rectangle(0, 0, bar_w, h, fill=color, outline="")
+
+    pct = int(level * 100)
+    self.motion_pct_label.config(text=f"{pct}%", fg=color)
+
+# ─── UI CALLBACKS ────────────────────────────────────────────
+def _toggle_monitoring(self):
+    """Toggle armed/disarmed state."""
+    self.monitoring = not self.monitoring
+    if self.monitoring:
+        self.monitor_btn.config(text="■  DISARM SYSTEM",
+                                bg="#221111", fg=THEME["accent_red"])
+        self.status_indicator.config(text="● ARMED", fg=THEME["accent_red"])
+        self._log("System ARMED — monitoring for motion", "alert")
+    else:
+        self.monitor_btn.config(text="▶  ARM SYSTEM",
+                                bg="#112211", fg=THEME["accent_green"])
+        self.status_indicator.config(text="● STANDBY", fg=THEME["accent_amber"])
+        self._log("System DISARMED — standby mode", "info")
+
+def _toggle_night_vision(self):
+    """Toggle night vision filter."""
+    self.night_vision = not self.night_vision
+    if self.night_vision:
+        self.nv_btn.config(text="☾  NIGHT VISION: ON",
+                           bg="#112211", fg=THEME["accent_green"])
+        self._log("Night vision ENABLED", "info")
+    else:
+        self.nv_btn.config(text="☾  NIGHT VISION: OFF",
+                           bg=THEME["bg_widget"], fg=THEME["text_dim"])
+        self._log("Night vision DISABLED", "dim")
+
+def _on_sensitivity_change(self, val):
+    """Handle sensitivity slider change."""
+    v = int(float(val))
+    self.detector.set_sensitivity(v)
+    if v <= 10:
+        desc = "VERY HIGH"
+    elif v <= 20:
+        desc = "HIGH"
+    elif v <= 30:
+        desc = "MEDIUM"
+    elif v <= 40:
+        desc = "LOW"
+    else:
+        desc = "VERY LOW"
+    self.sens_value_label.config(text=f"THRESHOLD: {v}  ({desc})")
+
+def _on_area_change(self, val):
+    """Handle min area slider change."""
+    self.detector.min_area = int(float(val))
+
+# ─── CLOCK & STATS ───────────────────────────────────────────
+def _update_clock(self):
+    now = datetime.datetime.now().strftime("%H:%M:%S")
+    self.clock_label.config(text=now)
+
+def _update_stats(self):
+    elapsed = datetime.datetime.now() - self.session_start
+    hours, rem = divmod(int(elapsed.total_seconds()), 3600)
+    mins, secs = divmod(rem, 60)
+    self.stat_labels["uptime"].config(text=f"{hours:02d}:{mins:02d}:{secs:02d}")
+    self.stat_labels["alerts"].config(text=str(self.alert_count))
+
+    # Count captures
+    try:
+        count = len([f for f in os.listdir(CONFIG["capture_dir"])
+                     if f.endswith(".jpg")])
+        self.stat_labels["captures"].config(text=str(count))
+    except:
+        pass
+
+# ─── LOGGING ─────────────────────────────────────────────────
+def _log(self, message, tag="info"):
+    """Thread-safe logging to the event log."""
+    ts = datetime.datetime.now().strftime("%H:%M:%S")
+    self.log_queue.put((f"[{ts}] {message}\n", tag))
+
+def _process_log_queue(self):
+    """Process pending log messages on the main thread."""
+    while not self.log_queue.empty():
+        try:
+            msg, tag = self.log_queue.get_nowait()
+            self.log_text.config(state="normal")
+            self.log_text.insert("end", msg, tag)
+            self.log_text.see("end")
+            # Trim if too long
+            line_count = int(self.log_text.index("end-1c").split(".")[0])
+            if line_count > CONFIG["max_log_lines"]:
+                self.log_text.delete("1.0", "50.0")
+            self.log_text.config(state="disabled")
+        except queue.Empty:
+            break
+
+# ─── SHUTDOWN ────────────────────────────────────────────────
+def _on_close(self):
+    """Clean shutdown."""
+    self.closing = True
+    self._log("SENTINEL shutting down...", "warn")
+    self.camera.stop()
+    time.sleep(0.1)
+    self.root.destroy()
+
+def run(self):
+    """Start the application."""
+    self.root.mainloop()
+```
+
+# ─── ENTRY POINT ─────────────────────────────────────────────────
+
+if **name** == “**main**”:
+print(”=” * 60)
+print(”  SENTINEL v3.0 — Tactical Surveillance System”)
+print(”  Starting up…”)
+print(”=” * 60)
+
+```
+app = SentinelApp()
+app.run()
+```
